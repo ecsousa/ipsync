@@ -5,10 +5,15 @@ case "$1" in
     configure)
         if [ -d /run/systemd/system ]; then
             systemctl daemon-reload || true
+            if [ -n "$2" ]; then
+                systemctl try-restart ipsync.service || true
+            fi
         fi
-        echo "ipsync has been installed."
-        echo "Edit /etc/ipsync/config.yaml, then enable and start the service:"
-        echo "  sudo systemctl enable --now ipsync"
+        if [ -z "$2" ]; then
+            echo "ipsync has been installed."
+            echo "Edit /etc/ipsync/config.yaml, then enable and start the service:"
+            echo "  sudo systemctl enable --now ipsync"
+        fi
         ;;
 esac
 

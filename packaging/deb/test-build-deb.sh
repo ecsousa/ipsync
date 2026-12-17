@@ -77,6 +77,7 @@ export DEB_TEST_CAPTURE_DIR="$CAPTURE_DIR"
 # Test 1: x64 build produces ipsync-x64-0.0.1.deb with amd64 control and exact modes
 "$BUILD_SCRIPT" x64 0.0.1 "$DUMMY_BINARY" "$OUT_DIR"
 test -f "$OUT_DIR/ipsync-x64-0.0.1.deb"
+assert_eq "755" "$(file_mode "$CAPTURE_DIR")" "staging root mode"
 assert_eq "755" "$(file_mode "$CAPTURE_DIR/usr/local/bin/ipsync")" "binary mode"
 assert_eq "600" "$(file_mode "$CAPTURE_DIR/etc/ipsync/config.yaml")" "config.yaml mode"
 assert_eq "644" "$(file_mode "$CAPTURE_DIR/lib/systemd/system/ipsync.service")" "ipsync.service mode"
@@ -104,4 +105,11 @@ assert_fails "leading v in version" "$BUILD_SCRIPT" x64 v0.0.1 "$DUMMY_BINARY" "
 # Test 5: missing binary rejected
 assert_fails "missing binary" "$BUILD_SCRIPT" x64 0.0.1 "$TMP_ROOT/does-not-exist" "$OUT_DIR"
 
-echo "PASS: all build-deb.sh tests passed (5/5)"
+# Test 6: postinst prints setup instructions on fresh install only and calls try-restart on upgrade
+FRESH_OUT="$("$SCRIPT_DIR/postinst" configure "")"
+echo "$FRESH_OUT" | grep -q "Edit /etc/ipsync/config.yaml"
+UPGRADE_OUT="$("$SCRIPT_DIR/postinst" configure "0.0.1")"
+assert_eq "" "$UPGRADE_OUT" "postinst upgrade output should be empty"
+assert_grep 'systemctl try-restart ipsync\.service' "$SCRIPT_DIR/postinst" "postinst try-restart on upgrade"
+
+echo "PASS: all build-deb.sh tests passed (6/6)"

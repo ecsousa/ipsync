@@ -178,6 +178,7 @@ jobs:
             fi
 
             contents="$(dpkg-deb --contents "$deb")"
+            echo "$contents" | grep -Eq '^drwxr-xr-x root/root .*\./$'
             echo "$contents" | grep -Eq '^-rwxr-xr-x root/root .*\./usr/local/bin/ipsync$'
             echo "$contents" | grep -Eq '^-rw------- root/root .*\./etc/ipsync/config\.yaml$'
             echo "$contents" | grep -Eq '^-rw-r--r-- root/root .*\./lib/systemd/system/ipsync\.service$'

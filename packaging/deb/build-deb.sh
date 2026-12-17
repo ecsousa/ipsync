@@ -43,8 +43,10 @@ if [ ! -f "$BINARY_PATH" ]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-STAGE_DIR="$(mktemp -d)"
-trap 'rm -rf "$STAGE_DIR"' EXIT
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+STAGE_DIR="$WORK_DIR/pkg"
+install -d -m 0755 "$STAGE_DIR"
 
 install -d -m 0755 \
     "$STAGE_DIR/usr/local/bin" \
