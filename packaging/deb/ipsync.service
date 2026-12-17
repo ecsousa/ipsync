@@ -1,0 +1,13 @@
+[Unit]
+Description=ipsync Dynamic DNS and IP Synchronization Client
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/ipsync --config /etc/ipsync/config.yaml
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

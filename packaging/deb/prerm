@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    remove)
+        if [ -d /run/systemd/system ]; then
+            systemctl stop ipsync.service || true
+            systemctl disable ipsync.service || true
+        fi
+        ;;
+esac
+
+exit 0

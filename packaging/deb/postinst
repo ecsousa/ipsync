@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        echo "ipsync has been installed."
+        echo "Edit /etc/ipsync/config.yaml, then enable and start the service:"
+        echo "  sudo systemctl enable --now ipsync"
+        ;;
+esac
+
+exit 0
