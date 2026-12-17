@@ -1,0 +1,34 @@
+# Sample ipsync configuration
+# Edit this file with your provider credentials and watchers, then enable the service:
+#   sudo systemctl enable --now ipsync
+#
+# Test your configuration before enabling the service:
+#   sudo ipsync --config /etc/ipsync/config.yaml --dry-run
+
+config:
+  pooling: 5m
+
+providers:
+  - name: example.com
+    type: cloudflare
+    config:
+      - zone: example.com
+      - apikey: your-cloudflare-api-token
+  - name: site-a
+    type: unifi
+    config:
+      - host: unifi.site-a.example.com
+      - apikey: your-unifi-api-key
+
+watchers:
+  - source: local:ipv6
+    include: ::6/::ffff:ffff:ffff:ffff
+    exclude: fd00::/7
+    target: example.com:host.example.com
+  - source: local:ipv4
+    includes:
+      - 192.168.0.0/16
+      - 10.0.0.0/8
+    target: example.com:host.example.com
+  - source: site-a:wan1.ipv4
+    target: example.com:vpn.example.com
