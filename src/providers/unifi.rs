@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
+use tokio::sync::OnceCell;
 use tracing::debug;
 
 #[derive(Debug, Deserialize)]
@@ -18,6 +19,7 @@ pub struct UnifiProvider {
     client: Client,
     base_url: String,
     apikey: String,
+    site_id: OnceCell<String>,
 }
 
 impl Default for UnifiProvider {
@@ -36,6 +38,7 @@ impl UnifiProvider {
             client,
             base_url: String::new(),
             apikey: String::new(),
+            site_id: OnceCell::new(),
         }
     }
 
@@ -211,6 +214,206 @@ impl UnifiProvider {
 
         Ok(())
     }
+
+    async fn resolve_site_id(&self) -> Result<&str> {
+        self.site_id
+            .get_or_try_init(|| async {
+                let url = format!("{}/proxy/network/integration/v1/sites", self.base_url);
+                debug!("Resolving UniFi site ID from {}", url);
+
+                let resp = self
+                    .client
+                    .get(&url)
+                    .header("X-API-KEY", &self.apikey)
+                    .send()
+                    .await
+                    .context("failed to query UniFi integration sites endpoint")?;
+
+                let status = resp.status();
+                let text = resp
+                    .text()
+                    .await
+                    .context("failed to read UniFi integration sites response")?;
+
+                if !status.is_success() {
+                    bail!(
+                        "UniFi API error in integration/v1/sites: HTTP {} - {}",
+                        status,
+                        text
+                    );
+                }
+
+                let env: UnifiEnvelope<Value> = serde_json::from_str(&text)
+                    .with_context(|| format!("failed to parse UniFi sites JSON: {}", text))?;
+
+                let site = env
+                    .data
+                    .iter()
+                    .find(|s| {
+                        s.get("internalReference").and_then(|v| v.as_str()) == Some("default")
+                    })
+                    .or_else(|| env.data.first())
+                    .ok_or_else(|| anyhow!("no UniFi sites returned by integration API"))?;
+
+                let id = site
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("UniFi site entry is missing 'id'"))?;
+
+                Ok(id.to_string())
+            })
+            .await
+            .map(String::as_str)
+    }
+
+    async fn query_dns_policies(&self, site_id: &str, filter: &str) -> Result<Vec<Value>> {
+        let url = format!(
+            "{}/proxy/network/integration/v1/sites/{}/dns/policies?filter={}",
+            self.base_url,
+            site_id,
+            urlencoding::encode(filter)
+        );
+        debug!("Querying UniFi DNS policies from {}", url);
+
+        let resp = self
+            .client
+            .get(&url)
+            .header("X-API-KEY", &self.apikey)
+            .send()
+            .await
+            .context("failed to query UniFi DNS policies endpoint")?;
+
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .context("failed to read UniFi DNS policies response")?;
+
+        if !status.is_success() {
+            bail!(
+                "UniFi API error in dns/policies: HTTP {} - {}",
+                status,
+                text
+            );
+        }
+
+        let env: UnifiEnvelope<Value> = serde_json::from_str(&text)
+            .with_context(|| format!("failed to parse UniFi DNS policies JSON: {}", text))?;
+
+        Ok(env.data)
+    }
+
+    async fn get_dns_ips(&self, domain: &str) -> Result<Vec<IpAddr>> {
+        let site_id = self.resolve_site_id().await?;
+        let filter = format!("and(enabled.eq(true), domain.eq('{}'))", domain);
+        let policies = self.query_dns_policies(site_id, &filter).await?;
+
+        let mut ips = Vec::new();
+        for policy in &policies {
+            let rec_type = policy.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_ip = match rec_type {
+                "A_RECORD" => policy.get("ipv4Address").and_then(|v| v.as_str()),
+                "AAAA_RECORD" => policy.get("ipv6Address").and_then(|v| v.as_str()),
+                _ => None,
+            };
+            if let Some(ip_str) = raw_ip {
+                if let Ok(ip) = ip_str.trim().parse::<IpAddr>() {
+                    if !ips.contains(&ip) {
+                        ips.push(ip);
+                    }
+                }
+            }
+        }
+
+        Ok(ips)
+    }
+
+    async fn set_dns_ip(&self, domain: &str, ip: IpAddr, ttl: Option<u64>) -> Result<()> {
+        let site_id = self.resolve_site_id().await?;
+        let (record_type, ip_field) = match ip {
+            IpAddr::V4(_) => ("A_RECORD", "ipv4Address"),
+            IpAddr::V6(_) => ("AAAA_RECORD", "ipv6Address"),
+        };
+
+        let filter = format!(
+            "and(enabled.eq(true), type.eq('{}'), domain.eq('{}'))",
+            record_type, domain
+        );
+        let policies = self.query_dns_policies(site_id, &filter).await?;
+        let existing = policies.first();
+
+        let ttl_seconds = ttl.unwrap_or_else(|| {
+            existing
+                .and_then(|p| p.get("ttlSeconds"))
+                .and_then(|t| t.as_u64())
+                .unwrap_or(60)
+        });
+
+        let payload = json!({
+            "type": record_type,
+            "enabled": true,
+            "domain": domain,
+            ip_field: ip.to_string(),
+            "ttlSeconds": ttl_seconds,
+        });
+
+        let resp = if let Some(policy_id) = existing
+            .and_then(|p| p.get("id"))
+            .and_then(|v| v.as_str())
+        {
+            let put_url = format!(
+                "{}/proxy/network/integration/v1/sites/{}/dns/policies/{}",
+                self.base_url, site_id, policy_id
+            );
+            debug!(
+                "Updating UniFi DNS {} record '{}' (id: {}) -> {} (ttl: {})",
+                record_type, domain, policy_id, ip, ttl_seconds
+            );
+            self.client
+                .put(&put_url)
+                .header("X-API-KEY", &self.apikey)
+                .json(&payload)
+                .send()
+                .await
+                .with_context(|| {
+                    format!("failed to update UniFi DNS {} record '{}'", record_type, domain)
+                })?
+        } else {
+            let post_url = format!(
+                "{}/proxy/network/integration/v1/sites/{}/dns/policies",
+                self.base_url, site_id
+            );
+            debug!(
+                "Creating UniFi DNS {} record '{}' -> {} (ttl: {})",
+                record_type, domain, ip, ttl_seconds
+            );
+            self.client
+                .post(&post_url)
+                .header("X-API-KEY", &self.apikey)
+                .json(&payload)
+                .send()
+                .await
+                .with_context(|| {
+                    format!("failed to create UniFi DNS {} record '{}'", record_type, domain)
+                })?
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            bail!(
+                "UniFi DNS upsert failed for '{}' ({}): HTTP {} - {}",
+                domain,
+                record_type,
+                status,
+                body
+            );
+        }
+
+        Ok(())
+    }
 }
 
 fn parse_unifi_ipv6(raw: &str) -> Option<Ipv6Addr> {
@@ -265,6 +468,7 @@ impl Provider for UnifiProvider {
         }
 
         self.apikey = apikey;
+        self.site_id = OnceCell::new();
         Ok(())
     }
 
@@ -279,8 +483,15 @@ impl Provider for UnifiProvider {
                 }
                 Ok(())
             }
+            _ if name.starts_with("dns:") => {
+                let domain = name["dns:".len()..].trim();
+                if domain.is_empty() {
+                    bail!("unifi dns selector requires a domain (dns:$DOMAIN)");
+                }
+                Ok(())
+            }
             other => bail!(
-                "unsupported unifi get selector '{}': expected wan1.ipv4, wan1.ipv6, wan2.ipv4, wan2.ipv6, or vpnclient:$NAME",
+                "unsupported unifi get selector '{}': expected wan1.ipv4, wan1.ipv6, wan2.ipv4, wan2.ipv6, vpnclient:$NAME, or dns:$DOMAIN",
                 other
             ),
         }
@@ -293,9 +504,14 @@ impl Provider for UnifiProvider {
                 bail!("unifi vpnclient selector requires a name (vpnclient:$NAME)");
             }
             Ok(())
+        } else if let Some(domain) = name.strip_prefix("dns:") {
+            if domain.trim().is_empty() {
+                bail!("unifi dns selector requires a domain (dns:$DOMAIN)");
+            }
+            Ok(())
         } else {
             bail!(
-                "unsupported unifi set selector '{}': only 'vpnclient:$NAME' can be updated",
+                "unsupported unifi set selector '{}': only 'vpnclient:$NAME' or 'dns:$DOMAIN' can be updated",
                 name
             )
         }
@@ -315,14 +531,21 @@ impl Provider for UnifiProvider {
                 }
                 self.get_vpn_client_ip(vpn_name).await
             }
+            _ if name.starts_with("dns:") => {
+                let domain = name["dns:".len()..].trim();
+                if domain.is_empty() {
+                    bail!("unifi dns selector requires a domain (dns:$DOMAIN)");
+                }
+                self.get_dns_ips(domain).await
+            }
             other => bail!(
-                "unsupported unifi get selector '{}': expected wan1.ipv4, wan1.ipv6, wan2.ipv4, wan2.ipv6, or vpnclient:$NAME",
+                "unsupported unifi get selector '{}': expected wan1.ipv4, wan1.ipv6, wan2.ipv4, wan2.ipv6, vpnclient:$NAME, or dns:$DOMAIN",
                 other
             ),
         }
     }
 
-    async fn set(&self, name: &str, ip: IpAddr, _ttl: Option<u64>) -> Result<()> {
+    async fn set(&self, name: &str, ip: IpAddr, ttl: Option<u64>) -> Result<()> {
         let name = name.trim();
         if let Some(vpn_name) = name.strip_prefix("vpnclient:") {
             let vpn_name = vpn_name.trim();
@@ -330,9 +553,15 @@ impl Provider for UnifiProvider {
                 bail!("unifi vpnclient selector requires a name (vpnclient:$NAME)");
             }
             self.set_vpn_client_ip(vpn_name, ip).await
+        } else if let Some(domain) = name.strip_prefix("dns:") {
+            let domain = domain.trim();
+            if domain.is_empty() {
+                bail!("unifi dns selector requires a domain (dns:$DOMAIN)");
+            }
+            self.set_dns_ip(domain, ip, ttl).await
         } else {
             bail!(
-                "unsupported unifi set selector '{}': only 'vpnclient:$NAME' can be updated",
+                "unsupported unifi set selector '{}': only 'vpnclient:$NAME' or 'dns:$DOMAIN' can be updated",
                 name
             )
         }
@@ -342,7 +571,7 @@ impl Provider for UnifiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{header, method, path};
+    use wiremock::matchers::{body_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
@@ -456,6 +685,428 @@ mod tests {
 
         provider
             .set("vpnclient:Unifi-BR", "2001:db8::1234".parse().unwrap(), None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_unifi_dns_validation() {
+        let provider = UnifiProvider::new();
+
+        assert!(provider.validate_source("dns:nas.example.com").is_ok());
+        assert!(provider.validate_target("dns:nas.example.com").is_ok());
+
+        assert!(provider.validate_source("dns:").is_err());
+        assert!(provider.validate_source("dns:   ").is_err());
+        assert!(provider.validate_target("dns:").is_err());
+        assert!(provider.validate_target("dns:   ").is_err());
+
+        assert!(provider.get("dns:").await.is_err());
+        assert!(
+            provider
+                .set("dns:", "192.168.1.10".parse().unwrap(), None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unifi_site_id_selection_and_empty_error() {
+        // 1. Multiple sites: picks internalReference == "default" even if not first, and caches siteId
+        let server_multi = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/proxy/network/integration/v1/sites"))
+            .and(header("X-API-KEY", "unifi-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "offset": 0,
+                "limit": 25,
+                "count": 2,
+                "totalCount": 2,
+                "data": [
+                    { "id": "site-other-id", "internalReference": "other", "name": "Other" },
+                    { "id": "site-default-id", "internalReference": "default", "name": "Default" }
+                ]
+            })))
+            .expect(1)
+            .mount(&server_multi)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(
+                "/proxy/network/integration/v1/sites/site-default-id/dns/policies",
+            ))
+            .and(query_param(
+                "filter",
+                "and(enabled.eq(true), domain.eq('a.example.com'))",
+            ))
+            .and(header("X-API-KEY", "unifi-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": []
+            })))
+            .expect(2)
+            .mount(&server_multi)
+            .await;
+
+        let mut prov_multi = UnifiProvider::new();
+        let mut cfg = HashMap::new();
+        cfg.insert("host".to_string(), "unifi.site-a.example.com".to_string());
+        cfg.insert("apikey".to_string(), "unifi-key".to_string());
+        cfg.insert("base_url".to_string(), server_multi.uri());
+        prov_multi.initialize(&cfg).await.unwrap();
+
+        assert!(prov_multi.get("dns:a.example.com").await.unwrap().is_empty());
+        assert!(prov_multi.get("dns:a.example.com").await.unwrap().is_empty());
+
+        // 2. Fallback to data[0] when no "default" internalReference exists
+        let server_fallback = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/proxy/network/integration/v1/sites"))
+            .and(header("X-API-KEY", "unifi-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    { "id": "site-branch-id", "internalReference": "branch", "name": "Branch" }
+                ]
+            })))
+            .expect(1)
+            .mount(&server_fallback)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(
+                "/proxy/network/integration/v1/sites/site-branch-id/dns/policies",
+            ))
+            .and(header("X-API-KEY", "unifi-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": []
+            })))
+            .expect(1)
+            .mount(&server_fallback)
+            .await;
+
+        let mut prov_fallback = UnifiProvider::new();
+        cfg.insert("base_url".to_string(), server_fallback.uri());
+        prov_fallback.initialize(&cfg).await.unwrap();
+        assert!(
+            prov_fallback
+                .get("dns:a.example.com")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // 3. Empty sites list returns an error
+        let server_empty = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/proxy/network/integration/v1/sites"))
+            .and(header("X-API-KEY", "unifi-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": []
+            })))
+            .mount(&server_empty)
+            .await;
+
+        let mut prov_empty = UnifiProvider::new();
+        cfg.insert("base_url".to_string(), server_empty.uri());
+        prov_empty.initialize(&cfg).await.unwrap();
+        assert!(prov_empty.get("dns:a.example.com").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_unifi_dns_get_and_set_create_and_update() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/proxy/network/integration/v1/sites"))
+            .and(header("X-API-KEY", "unifi-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "offset": 0,
+                "limit": 25,
+                "count": 1,
+                "totalCount": 1,
+                "data": [
+                    {
+                        "id": "site-123",
+                        "internalReference": "default",
+                        "name": "Default"
+                    }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // GET all records for nas.example.com (includes CNAME_RECORD and bad IP which should be ignored)
+        Mock::given(method("GET"))
+            .and(path(
+                "/proxy/network/integration/v1/sites/site-123/dns/policies",
+            ))
+            .and(query_param(
+                "filter",
+                "and(enabled.eq(true), domain.eq('nas.example.com'))",
+            ))
+            .and(header("X-API-KEY", "unifi-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {
+                        "type": "A_RECORD",
+                        "id": "pol-a",
+                        "enabled": true,
+                        "domain": "nas.example.com",
+                        "ipv4Address": "192.168.1.10",
+                        "ttlSeconds": 14400
+                    },
+                    {
+                        "type": "AAAA_RECORD",
+                        "id": "pol-aaaa",
+                        "enabled": true,
+                        "domain": "nas.example.com",
+                        "ipv6Address": "2001:db8::6",
+                        "ttlSeconds": 0
+                    },
+                    {
+                        "type": "CNAME_RECORD",
+                        "id": "pol-cname",
+                        "enabled": true,
+                        "domain": "nas.example.com",
+                        "target": "other.example.com"
+                    }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Update existing A_RECORD with ttl=None -> preserves ttlSeconds: 14400
+        Mock::given(method("GET"))
+            .and(path(
+                "/proxy/network/integration/v1/sites/site-123/dns/policies",
+            ))
+            .and(query_param(
+                "filter",
+                "and(enabled.eq(true), type.eq('A_RECORD'), domain.eq('nas.example.com'))",
+            ))
+            .and(header("X-API-KEY", "unifi-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {
+                        "type": "A_RECORD",
+                        "id": "pol-a",
+                        "enabled": true,
+                        "domain": "nas.example.com",
+                        "ipv4Address": "192.168.1.10",
+                        "ttlSeconds": 14400
+                    }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path(
+                "/proxy/network/integration/v1/sites/site-123/dns/policies/pol-a",
+            ))
+            .and(header("X-API-KEY", "unifi-key"))
+            .and(body_json(json!({
+                "type": "A_RECORD",
+                "enabled": true,
+                "domain": "nas.example.com",
+                "ipv4Address": "192.168.1.20",
+                "ttlSeconds": 14400
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "type": "A_RECORD",
+                "id": "pol-a",
+                "enabled": true,
+                "domain": "nas.example.com",
+                "ipv4Address": "192.168.1.20",
+                "ttlSeconds": 14400
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Update existing AAAA_RECORD with explicit ttl=Some(300) -> overrides ttlSeconds: 0
+        Mock::given(method("GET"))
+            .and(path(
+                "/proxy/network/integration/v1/sites/site-123/dns/policies",
+            ))
+            .and(query_param(
+                "filter",
+                "and(enabled.eq(true), type.eq('AAAA_RECORD'), domain.eq('nas.example.com'))",
+            ))
+            .and(header("X-API-KEY", "unifi-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {
+                        "type": "AAAA_RECORD",
+                        "id": "pol-aaaa",
+                        "enabled": true,
+                        "domain": "nas.example.com",
+                        "ipv6Address": "2001:db8::6",
+                        "ttlSeconds": 0
+                    }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path(
+                "/proxy/network/integration/v1/sites/site-123/dns/policies/pol-aaaa",
+            ))
+            .and(header("X-API-KEY", "unifi-key"))
+            .and(body_json(json!({
+                "type": "AAAA_RECORD",
+                "enabled": true,
+                "domain": "nas.example.com",
+                "ipv6Address": "2001:db8::7",
+                "ttlSeconds": 300
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "type": "AAAA_RECORD",
+                "id": "pol-aaaa",
+                "enabled": true,
+                "domain": "nas.example.com",
+                "ipv6Address": "2001:db8::7",
+                "ttlSeconds": 300
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Create new A_RECORD with ttl=None -> defaults to ttlSeconds: 60
+        Mock::given(method("GET"))
+            .and(path(
+                "/proxy/network/integration/v1/sites/site-123/dns/policies",
+            ))
+            .and(query_param(
+                "filter",
+                "and(enabled.eq(true), type.eq('A_RECORD'), domain.eq('new.example.com'))",
+            ))
+            .and(header("X-API-KEY", "unifi-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(
+                "/proxy/network/integration/v1/sites/site-123/dns/policies",
+            ))
+            .and(header("X-API-KEY", "unifi-key"))
+            .and(body_json(json!({
+                "type": "A_RECORD",
+                "enabled": true,
+                "domain": "new.example.com",
+                "ipv4Address": "192.168.1.50",
+                "ttlSeconds": 60
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "type": "A_RECORD",
+                "id": "pol-new-a",
+                "enabled": true,
+                "domain": "new.example.com",
+                "ipv4Address": "192.168.1.50",
+                "ttlSeconds": 60
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Create new AAAA_RECORD with explicit ttl=Some(120)
+        Mock::given(method("GET"))
+            .and(path(
+                "/proxy/network/integration/v1/sites/site-123/dns/policies",
+            ))
+            .and(query_param(
+                "filter",
+                "and(enabled.eq(true), type.eq('AAAA_RECORD'), domain.eq('new6.example.com'))",
+            ))
+            .and(header("X-API-KEY", "unifi-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(
+                "/proxy/network/integration/v1/sites/site-123/dns/policies",
+            ))
+            .and(header("X-API-KEY", "unifi-key"))
+            .and(body_json(json!({
+                "type": "AAAA_RECORD",
+                "enabled": true,
+                "domain": "new6.example.com",
+                "ipv6Address": "2001:db8::50",
+                "ttlSeconds": 120
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "type": "AAAA_RECORD",
+                "id": "pol-new-aaaa",
+                "enabled": true,
+                "domain": "new6.example.com",
+                "ipv6Address": "2001:db8::50",
+                "ttlSeconds": 120
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut provider = UnifiProvider::new();
+        let mut cfg = HashMap::new();
+        cfg.insert("host".to_string(), "unifi.site-a.example.com".to_string());
+        cfg.insert("apikey".to_string(), "unifi-key".to_string());
+        cfg.insert("base_url".to_string(), server.uri());
+        provider.initialize(&cfg).await.unwrap();
+
+        let ips = provider.get("dns:nas.example.com").await.unwrap();
+        assert_eq!(
+            ips,
+            vec![
+                "192.168.1.10".parse::<IpAddr>().unwrap(),
+                "2001:db8::6".parse::<IpAddr>().unwrap(),
+            ]
+        );
+
+        provider
+            .set(
+                "dns:nas.example.com",
+                "192.168.1.20".parse().unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        provider
+            .set(
+                "dns:nas.example.com",
+                "2001:db8::7".parse().unwrap(),
+                Some(300),
+            )
+            .await
+            .unwrap();
+
+        provider
+            .set(
+                "dns:new.example.com",
+                "192.168.1.50".parse().unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        provider
+            .set(
+                "dns:new6.example.com",
+                "2001:db8::50".parse().unwrap(),
+                Some(120),
+            )
             .await
             .unwrap();
     }
