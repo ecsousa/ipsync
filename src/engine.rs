@@ -12,6 +12,7 @@ pub struct WatcherState {
     pub includes: Vec<IpFilter>,
     pub excludes: Vec<IpFilter>,
     pub targets: Vec<String>,
+    pub ttl: Option<u64>,
     pub last_ip: Option<IpAddr>,
 }
 
@@ -49,6 +50,7 @@ impl WatcherState {
             includes,
             excludes,
             targets,
+            ttl: cfg.ttl,
             last_ip: None,
         })
     }
@@ -217,6 +219,7 @@ impl DdnsEngine {
                 target,
                 tgt_param,
                 current_ip,
+                watcher.ttl,
                 dry_run,
             )
             .await
@@ -244,6 +247,7 @@ impl DdnsEngine {
         target_full: &str,
         tgt_param: &str,
         current_ip: IpAddr,
+        ttl: Option<u64>,
         dry_run: bool,
     ) -> Result<()> {
         let existing_ips = tgt_provider
@@ -285,7 +289,7 @@ impl DdnsEngine {
 
         info!("Setting '{}' to {}", target_full, current_ip);
         tgt_provider
-            .set(tgt_param, current_ip)
+            .set(tgt_param, current_ip, ttl)
             .await
             .with_context(|| format!("failed to set IP {} on target '{}'", current_ip, target_full))
     }
@@ -301,7 +305,7 @@ mod tests {
     struct MockProvider {
         records: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
         get_calls: Arc<Mutex<usize>>,
-        set_calls: Arc<Mutex<Vec<(String, IpAddr)>>>,
+        set_calls: Arc<Mutex<Vec<(String, IpAddr, Option<u64>)>>>,
     }
 
     impl MockProvider {
@@ -337,11 +341,11 @@ mod tests {
                 .unwrap_or_default())
         }
 
-        async fn set(&self, name: &str, ip: IpAddr) -> Result<()> {
+        async fn set(&self, name: &str, ip: IpAddr, ttl: Option<u64>) -> Result<()> {
             self.set_calls
                 .lock()
                 .unwrap()
-                .push((name.to_string(), ip));
+                .push((name.to_string(), ip, ttl));
             let mut map = self.records.lock().unwrap();
             let entry = map.entry(name.to_string()).or_default();
             // Replace same-family IP or insert
@@ -381,6 +385,7 @@ mod tests {
             excludes: vec![],
             target: Some("example.com:nas.example.com".to_string()),
             targets: vec![],
+            ttl: Some(300),
         })
         .unwrap();
 
@@ -392,13 +397,14 @@ mod tests {
             excludes: vec![],
             target: Some("example.com:nas.example.com".to_string()),
             targets: vec![],
+            ttl: None,
         })
         .unwrap();
 
         let mut engine = DdnsEngine::with_providers(providers, vec![w_v6, w_v4], false);
 
         // Cycle 1 (initial run):
-        // - w_v6 filters down to 2600:1700::6, sees AAAA missing on CF, calls set
+        // - w_v6 filters down to 2600:1700::6, sees AAAA missing on CF, calls set with ttl=Some(300)
         // - w_v4 filters down to 192.168.1.50, sees A already matches on CF, does NOT call set
         engine.run_cycle().await;
 
@@ -407,7 +413,8 @@ mod tests {
             *cf_mock.set_calls.lock().unwrap(),
             vec![(
                 "nas.example.com".to_string(),
-                "2600:1700::6".parse::<IpAddr>().unwrap()
+                "2600:1700::6".parse::<IpAddr>().unwrap(),
+                Some(300)
             )]
         );
 
@@ -426,7 +433,8 @@ mod tests {
             cf_mock.set_calls.lock().unwrap()[1],
             (
                 "nas.example.com".to_string(),
-                "10.0.0.25".parse::<IpAddr>().unwrap()
+                "10.0.0.25".parse::<IpAddr>().unwrap(),
+                None
             )
         );
     }
@@ -448,6 +456,7 @@ mod tests {
             excludes: vec![],
             target: Some("example.com:nas.example.com".to_string()),
             targets: vec![],
+            ttl: None,
         })
         .unwrap();
 

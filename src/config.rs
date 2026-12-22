@@ -44,6 +44,8 @@ pub struct WatcherConfig {
     pub target: Option<String>,
     #[serde(default)]
     pub targets: Vec<String>,
+    #[serde(default)]
+    pub ttl: Option<u64>,
 }
 
 impl WatcherConfig {
@@ -264,5 +266,23 @@ watchers: []
             cfg.providers[0].config.get("insecure").map(String::as_str),
             Some("true")
         );
+    }
+
+    #[test]
+    fn test_watcher_ttl_parsing() {
+        let yaml = r#"
+config:
+  pooling: 1m
+providers: []
+watchers:
+  - source: local:ipv4
+    target: example.com:a.example.com
+    ttl: 120
+  - source: local:ipv6
+    target: example.com:b.example.com
+"#;
+        let cfg = AppConfig::from_yaml_str(yaml).unwrap();
+        assert_eq!(cfg.watchers[0].ttl, Some(120));
+        assert_eq!(cfg.watchers[1].ttl, None);
     }
 }

@@ -322,7 +322,7 @@ impl Provider for UnifiProvider {
         }
     }
 
-    async fn set(&self, name: &str, ip: IpAddr) -> Result<()> {
+    async fn set(&self, name: &str, ip: IpAddr, _ttl: Option<u64>) -> Result<()> {
         let name = name.trim();
         if let Some(vpn_name) = name.strip_prefix("vpnclient:") {
             let vpn_name = vpn_name.trim();
@@ -455,7 +455,7 @@ mod tests {
         assert_eq!(current, vec!["2001:db8::1".parse::<IpAddr>().unwrap()]);
 
         provider
-            .set("vpnclient:Unifi-BR", "2001:db8::1234".parse().unwrap())
+            .set("vpnclient:Unifi-BR", "2001:db8::1234".parse().unwrap(), None)
             .await
             .unwrap();
     }

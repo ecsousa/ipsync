@@ -190,7 +190,7 @@ impl Provider for CloudflareProvider {
         Ok(ips)
     }
 
-    async fn set(&self, name: &str, ip: IpAddr) -> Result<()> {
+    async fn set(&self, name: &str, ip: IpAddr, ttl: Option<u64>) -> Result<()> {
         let name = name.trim();
         if name.is_empty() {
             bail!("cloudflare set requires a DNS record name");
@@ -248,16 +248,18 @@ impl Provider for CloudflareProvider {
             .and_then(|r| r.get("proxied"))
             .and_then(|p| p.as_bool())
             .unwrap_or(false);
-        let ttl = existing
-            .and_then(|r| r.get("ttl"))
-            .and_then(|t| t.as_u64())
-            .unwrap_or(60);
+        let resolved_ttl = ttl.unwrap_or_else(|| {
+            existing
+                .and_then(|r| r.get("ttl"))
+                .and_then(|t| t.as_u64())
+                .unwrap_or(60)
+        });
 
         let payload = json!({
             "type": record_type,
             "name": name,
             "content": ip.to_string(),
-            "ttl": ttl,
+            "ttl": resolved_ttl,
             "proxied": proxied,
         });
 
@@ -315,7 +317,7 @@ impl Provider for CloudflareProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::matchers::{body_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
@@ -347,6 +349,7 @@ mod tests {
                     { "id": "rec-aaaa", "type": "AAAA", "name": "nas.example.com", "content": "2600:1700::6", "proxied": false, "ttl": 60 }
                 ]
             })))
+            .up_to_n_times(1)
             .mount(&server)
             .await;
 
@@ -382,6 +385,13 @@ mod tests {
 
         Mock::given(method("PUT"))
             .and(path("/zones/zone-123/dns_records/rec-a"))
+            .and(body_json(json!({
+                "type": "A",
+                "name": "nas.example.com",
+                "content": "192.168.1.20",
+                "ttl": 120,
+                "proxied": true
+            })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "success": true,
                 "result": { "id": "rec-a" }
@@ -391,7 +401,7 @@ mod tests {
             .await;
 
         provider
-            .set("nas.example.com", "192.168.1.20".parse().unwrap())
+            .set("nas.example.com", "192.168.1.20".parse().unwrap(), None)
             .await
             .unwrap();
 
@@ -409,6 +419,13 @@ mod tests {
 
         Mock::given(method("POST"))
             .and(path("/zones/zone-123/dns_records"))
+            .and(body_json(json!({
+                "type": "AAAA",
+                "name": "new.example.com",
+                "content": "2600:1700::99",
+                "ttl": 60,
+                "proxied": false
+            })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "success": true,
                 "result": { "id": "rec-new-aaaa" }
@@ -418,7 +435,108 @@ mod tests {
             .await;
 
         provider
-            .set("new.example.com", "2600:1700::99".parse().unwrap())
+            .set("new.example.com", "2600:1700::99".parse().unwrap(), None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_cloudflare_explicit_ttl_overrides_on_put_and_post() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/zones"))
+            .and(query_param("name", "example.com"))
+            .and(query_param("status", "active"))
+            .and(header("Authorization", "Bearer test-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "result": [{ "id": "zone-123", "name": "example.com" }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/zones/zone-123/dns_records"))
+            .and(query_param("type", "A"))
+            .and(query_param("name", "nas.example.com"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "result": [
+                    { "id": "rec-a", "type": "A", "name": "nas.example.com", "content": "192.168.1.10", "proxied": true, "ttl": 120 }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path("/zones/zone-123/dns_records/rec-a"))
+            .and(body_json(json!({
+                "type": "A",
+                "name": "nas.example.com",
+                "content": "192.168.1.30",
+                "ttl": 300,
+                "proxied": true
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "result": { "id": "rec-a" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/zones/zone-123/dns_records"))
+            .and(query_param("type", "A"))
+            .and(query_param("name", "new2.example.com"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "result": []
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/zones/zone-123/dns_records"))
+            .and(body_json(json!({
+                "type": "A",
+                "name": "new2.example.com",
+                "content": "192.168.1.31",
+                "ttl": 180,
+                "proxied": false
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "result": { "id": "rec-new-a" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut provider = CloudflareProvider::new();
+        let mut cfg = HashMap::new();
+        cfg.insert("zone".to_string(), "example.com".to_string());
+        cfg.insert("apikey".to_string(), "test-token".to_string());
+        cfg.insert("api_base_url".to_string(), server.uri());
+        provider.initialize(&cfg).await.unwrap();
+
+        provider
+            .set(
+                "nas.example.com",
+                "192.168.1.30".parse().unwrap(),
+                Some(300),
+            )
+            .await
+            .unwrap();
+
+        provider
+            .set(
+                "new2.example.com",
+                "192.168.1.31".parse().unwrap(),
+                Some(180),
+            )
             .await
             .unwrap();
     }
