@@ -869,6 +869,22 @@ mod tests {
                         "enabled": true,
                         "domain": "nas.example.com",
                         "target": "other.example.com"
+                    },
+                    {
+                        "type": "A_RECORD",
+                        "id": "pol-bad-a",
+                        "enabled": true,
+                        "domain": "nas.example.com",
+                        "ipv4Address": "not-an-ip",
+                        "ttlSeconds": 60
+                    },
+                    {
+                        "type": "AAAA_RECORD",
+                        "id": "pol-empty-aaaa",
+                        "enabled": true,
+                        "domain": "nas.example.com",
+                        "ipv6Address": "",
+                        "ttlSeconds": 60
                     }
                 ]
             })))
