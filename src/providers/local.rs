@@ -221,7 +221,7 @@ impl Provider for LocalProvider {
         Ok(ips)
     }
 
-    async fn set(&self, _name: &str, _ip: IpAddr) -> Result<()> {
+    async fn set(&self, _name: &str, _ip: IpAddr, _ttl: Option<u64>) -> Result<()> {
         bail!("local provider is read-only and does not support setting IP addresses")
     }
 }
@@ -250,7 +250,7 @@ mod tests {
         assert!(provider.get("invalid").await.is_err());
         assert!(
             provider
-                .set("ipv4", "192.168.1.1".parse().unwrap())
+                .set("ipv4", "192.168.1.1".parse().unwrap(), None)
                 .await
                 .is_err()
         );

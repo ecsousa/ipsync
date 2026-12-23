@@ -64,7 +64,10 @@ watchers:
   - source: local:ipv6
     include: ::6/::ffff:ffff:ffff:ffff
     exclude: fd00::/7
-    target: example.com:nas.example.com
+    targets:
+      - example.com:nas.example.com
+      - site-a:dns:nas.example.com
+    ttl: 60
   - source: local:ipv4
     includes:
       - 192.168.0.0/16
@@ -94,12 +97,13 @@ Defines named provider instances. Note that the `local` provider instance is alw
 |---|---|---|---|
 | `local` *(built-in)* | *(none)* | *(empty)* (all local IPs), `ipv4`, `ipv6` | *(not supported - read-only)* |
 | `cloudflare` | `zone` (zone name), `apikey` (API token) | `<record_name>` (returns all `A` and `AAAA` records) | `<record_name>` (`A` for IPv4, `AAAA` for IPv6) |
-| `unifi` | `host` (router hostname), `apikey` (API key), `insecure` (optional `true`/`false`, default `false`) | `wan1.ipv4`, `wan1.ipv6`, `wan2.ipv4`, `wan2.ipv6`, `vpnclient:$NAME` | `vpnclient:$NAME` (updates `wireguard_client_peer_ip`) |
+| `unifi` | `host` (router hostname), `apikey` (API key), `insecure` (optional `true`/`false`, default `false`) | `wan1.ipv4`, `wan1.ipv6`, `wan2.ipv4`, `wan2.ipv6`, `vpnclient:$NAME`, `dns:$DOMAIN` | `vpnclient:$NAME` (updates `wireguard_client_peer_ip`), `dns:$DOMAIN` (upserts `A_RECORD` / `AAAA_RECORD`) |
 
 #### 3. `watchers`
 Each watcher links a `source` (`<provider_instance>:<selector>`) to one or more `target` / `targets` (`<provider_instance>:<selector>`):
 - `include` / `includes`: Optional filter(s). If specified, an IP must match at least one include filter.
 - `exclude` / `excludes`: Optional filter(s). Any IP matching an exclude filter is discarded.
+- `ttl`: Optional DNS record TTL in seconds (used by `cloudflare` and `unifi` `dns:$DOMAIN` targets). When omitted, updates preserve the existing record's TTL and newly created records default to `60`.
 - Both CIDR notation (`192.168.0.0/16`, `fd00::/7`) and explicit bitmask notation (`::6/::ffff:ffff:ffff:ffff`, `192.168.1.0/255.255.255.0`) are supported.
 - If multiple IPs remain after filtering, the **first** matching IP is selected.
 
@@ -204,7 +208,7 @@ To add a new provider type:
    pub trait Provider: Send + Sync {
        async fn initialize(&mut self, config: &HashMap<String, String>) -> Result<()>;
        async fn get(&self, name: &str) -> Result<Vec<IpAddr>>;
-       async fn set(&self, name: &str, ip: IpAddr) -> Result<()>;
+       async fn set(&self, name: &str, ip: IpAddr, ttl: Option<u64>) -> Result<()>;
    }
    ```
 2. Register the provider type string in `create_provider()` in `src/providers/mod.rs`.

@@ -27,7 +27,9 @@ pub trait Provider: Send + Sync {
     async fn get(&self, name: &str) -> Result<Vec<IpAddr>>;
 
     /// Updates the target identified by `name` (the part after `<instance>:`) to `ip`.
-    async fn set(&self, name: &str, ip: IpAddr) -> Result<()>;
+    /// When `ttl` is `Some`, DNS providers use it on both create and update; when `None`,
+    /// existing record TTL is preserved on update and a default of `60` is used on create.
+    async fn set(&self, name: &str, ip: IpAddr, ttl: Option<u64>) -> Result<()>;
 }
 
 /// Factory function to instantiate a provider by its type name.
